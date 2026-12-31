@@ -840,15 +840,25 @@ pub struct Input {
     /// The wheel came with Control held by its own account, as a Windows touchpad pinch does.
     pub(crate) wheel_control: bool,
     /// The keys added with [`push_key`](Input::push_key), each with the length `text` had then.
-    key_text: Vec<(Key, usize)>,
+    key_text: Vec<RecordedKey>,
     /// Byte ranges of individual pastes among typed characters.
     pastes: Vec<Range<usize>>,
     held_pastes: Vec<Range<usize>>,
     /// Text and keys held back for a later pass, as in `text` and `key_text`.
     held_text: String,
-    held_keys: Vec<(Key, usize)>,
+    held_keys: Vec<RecordedKey>,
     /// The current keyboard input held while a programmatic focus request is validated.
     held_focus: HeldFocusInput,
+}
+
+// Empty pastes on either side of a key have the same byte offset. Keep the event counts
+// at the key as well, including raw shortcuts for hosts that append clipboard text directly.
+#[derive(Debug, Clone, Copy)]
+struct RecordedKey {
+    key: Key,
+    at: usize,
+    shortcuts: usize,
+    pastes: usize,
 }
 
 #[derive(Debug, Default)]
@@ -905,7 +915,12 @@ impl Input {
     /// ```
     pub fn push_key(&mut self, key: Key) {
         self.keys.push(key);
-        self.key_text.push((key, self.text.len()));
+        self.key_text.push(RecordedKey {
+            key,
+            at: self.text.len(),
+            shortcuts: self.shortcuts.len(),
+            pastes: self.pastes.len(),
+        });
     }
 
     /// Adds a key pressed with the modifier keys held, as a window delivers it: the shortcut
@@ -968,38 +983,68 @@ impl Input {
             }
             valid
         });
+        // Older hosts give no explicit paste ranges. Only the text between editing keys
+        // that contains the shortcut belongs to the paste.
+        if self.pastes.is_empty() && self.shortcuts.iter().any(|s| s.pastes()) {
+            let (mut first, mut from) = (0, 0);
+            for k in &mut self.key_text {
+                if k.key != Key::Space {
+                    let end = k.shortcuts.clamp(first, self.shortcuts.len());
+                    if self.shortcuts[first..end].iter().any(|s| s.pastes()) {
+                        self.pastes.push(from..k.at);
+                    }
+                    (first, from) = (end, k.at);
+                }
+                k.pastes = self.pastes.len();
+            }
+            if self.shortcuts[first..].iter().any(|s| s.pastes()) {
+                self.pastes.push(from..self.text.len());
+            }
+        }
         let (text, recorded) = (&self.text, &self.key_text);
-        let split = recorded.iter().enumerate().position(|(n, &(key, at))| {
-            if key == Key::Space {
+        let split = recorded.iter().enumerate().position(|(n, k)| {
+            if k.key == Key::Space {
                 return false;
             }
             let later = &recorded[n + 1..];
-            let next = (later.iter().find(|&&(k, _)| k != Key::Space)).map_or(text.len(), |k| k.1);
-            next > at || (key == Key::Tab && (!later.is_empty() || at < text.len()))
+            let (next, pastes) = later
+                .iter()
+                .find(|k| k.key != Key::Space)
+                .map_or((text.len(), self.pastes.len()), |k| (k.at, k.pastes));
+            next > k.at
+                || pastes > k.pastes
+                || (k.key == Key::Tab && (!later.is_empty() || k.at < text.len()))
         });
-        // Older hosts pass a paste shortcut and its text without explicit ranges. Even a
-        // clipboard image with no text is a paste.
-        if self.pastes.is_empty() && self.shortcuts.iter().any(|s| s.pastes()) {
-            let start = split.map_or(0, |n| self.key_text[n].1);
-            self.pastes.push(start..self.text.len());
-        }
         let Some(n) = split else {
             return;
         };
-        let at = self.key_text[n].1;
+        let RecordedKey { at, pastes, .. } = self.key_text[n];
         let later = &self.key_text[n + 1..];
         // The held keys are the last of `keys` that match them; keys pushed directly stay.
         let mut end = self.keys.len();
-        for &(key, _) in later.iter().rev() {
+        for &RecordedKey { key, .. } in later.iter().rev() {
             if let Some(i) = self.keys[..end].iter().rposition(|&k| k == key) {
                 self.keys.remove(i);
                 end = i;
             }
         }
-        self.held_keys.extend(later.iter().map(|&(key, from)| (key, from - at)));
+        // Use event order to break ties only for empty pastes at this byte offset.
+        let left = self.pastes.partition_point(|r| r.start < at);
+        let right = self.pastes.partition_point(|r| r.end <= at);
+        let split = pastes.clamp(left, right.max(left));
+        if let Some(range) = self.pastes[..split].last_mut()
+            && range.end > at
+        {
+            self.held_pastes.push(0..range.end - at);
+            range.end = at;
+        }
+        self.held_keys.extend(later.iter().map(|k| RecordedKey {
+            at: k.at - at,
+            pastes: k.pastes.saturating_sub(split),
+            shortcuts: 0,
+            key: k.key,
+        }));
         self.key_text.truncate(n + 1);
-        // A paste following Tab or a selection key belongs to the same pass as its text.
-        let split = self.pastes.partition_point(|range| range.start < at);
         for range in self.pastes.drain(split..) {
             self.held_pastes.push(range.start - at..range.end - at);
         }
@@ -1031,7 +1076,10 @@ impl Input {
     }
 
     pub(crate) fn has_held(&self) -> bool {
-        self.has_held_focus() || !self.held_text.is_empty() || !self.held_keys.is_empty()
+        self.has_held_focus()
+            || !self.held_text.is_empty()
+            || !self.held_keys.is_empty()
+            || !self.held_pastes.is_empty()
     }
 
     pub(crate) fn has_held_focus(&self) -> bool {
@@ -1083,13 +1131,13 @@ impl Input {
             self.held_focus.phase = FocusInputPhase::Replaying;
             return true;
         }
-        if self.held_text.is_empty() && self.held_keys.is_empty() {
+        if !self.has_held() {
             return false;
         }
         std::mem::swap(&mut self.text, &mut self.held_text);
         std::mem::swap(&mut self.key_text, &mut self.held_keys);
         std::mem::swap(&mut self.pastes, &mut self.held_pastes);
-        self.keys.extend(self.key_text.iter().map(|&(key, _)| key));
+        self.keys.extend(self.key_text.iter().map(|k| k.key));
         true
     }
 

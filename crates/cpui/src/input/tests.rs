@@ -17,6 +17,31 @@ fn text_after_a_key_waits_for_a_later_pass() {
 }
 
 #[test]
+fn legacy_paste_ranges_follow_the_text_across_two_splits() {
+    let mut input = Input::default();
+    // Older hosts append clipboard text directly, without calling push_paste.
+    input.push_key(Key::Backspace);
+    input.push_shortcut(Shortcut::command('v'));
+    input.text.push('猫');
+    input.push_key(Key::Left);
+    input.push_shortcut(Shortcut::command('v'));
+    input.text.push('é');
+    input.hold_later();
+    assert!(input.widget_text().is_empty());
+    assert!(!input.widget_pasted());
+    for expected in ["猫", "é"] {
+        input.end_frame();
+        assert!(input.release_held());
+        input.hold_later();
+        assert_eq!(input.widget_text(), expected);
+        assert_eq!(
+            input.widget_pastes(),
+            std::slice::from_ref(&(0..expected.len()))
+        );
+    }
+}
+
+#[test]
 fn keys_after_tab_wait_and_keep_their_place() {
     let mut input = Input::default();
     input.keys.push(Key::Left);
@@ -82,4 +107,50 @@ fn insert_and_delete_copy_paste_and_cut_outside_apple_platforms() {
         false => (Some(Key::Copy), true, Some(Key::Cut)),
     };
     assert_eq!((copy.editing(), paste.pastes(), cut.editing()), expected);
+}
+
+#[test]
+fn an_empty_paste_stays_on_its_side_of_an_editing_key() {
+    for explicit in [false, true] {
+        for before in [false, true] {
+            let mut input = Input::default();
+            if !before {
+                input.push_key(Key::Enter);
+            }
+            input.push_shortcut(Shortcut::command('v'));
+            if explicit {
+                input.push_paste("");
+            }
+            if before {
+                input.push_key(Key::Enter);
+                input.text.push('x');
+            }
+            input.hold_later();
+            assert_eq!(input.widget_keys(), [Key::Enter]);
+            assert_eq!(input.widget_pasted(), before);
+            assert!(input.widget_text().is_empty());
+            input.end_frame();
+            assert!(input.release_held());
+            input.hold_later();
+            assert_eq!(input.widget_pasted(), !before);
+            assert_eq!(input.widget_text(), if before { "x" } else { "" });
+        }
+    }
+}
+
+#[test]
+fn an_external_paste_after_an_empty_paste_is_reported_separately() {
+    let mut input = Input::default();
+    input.push_shortcut(Shortcut::command('v'));
+    input.push_paste("");
+    input.push_key(Key::Enter);
+    input.push_paste("one");
+    input.hold_later();
+    assert!(input.widget_pasted());
+    assert!(input.widget_text().is_empty());
+    input.end_frame();
+    assert!(input.release_held());
+    input.hold_later();
+    assert!(input.widget_pasted());
+    assert_eq!(input.widget_text(), "one");
 }
